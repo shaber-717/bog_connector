@@ -16,6 +16,12 @@
 # Both the token URL and API base URL are stored on BOG Integration Settings
 # rather than hard-coded, so they can be corrected from the UI the first time
 # this is tested against the real bank, without a redeploy.
+#
+# Logins are per company: Bank of Georgia issues API access per legal entity
+# (each company's own Business Online profile). A "BOG Company Credential"
+# record holds one company's Client ID / Secret. A company without one falls
+# back to the Client ID / Secret on BOG Integration Settings (the original
+# single-login setup), so existing mappings keep working unchanged.
 
 import json
 from datetime import date, datetime, timedelta
@@ -26,7 +32,9 @@ from frappe.utils import get_datetime, now_datetime
 from frappe.utils.password import get_decrypted_password
 
 CACHE_KEY = "bog_connector:access_token"
+CREDENTIAL_DOCTYPE = "BOG Company Credential"
 REQUEST_TIMEOUT = 30
+STATEMENT_WINDOW_DAYS = 30
 
 
 class BOGAPIError(Exception):
@@ -37,29 +45,52 @@ def get_settings():
 	return frappe.get_single("BOG Integration Settings")
 
 
-def _get_client_secret(settings):
-	# get_password() also works on the doc itself, but the explicit
-	# get_decrypted_password call makes it unambiguous that this stays
-	# server-side and is never put back on the response of a whitelisted call.
-	return get_decrypted_password(
-		"BOG Integration Settings", "BOG Integration Settings", "client_secret"
+def _get_credentials(company=None):
+	"""Return (client_id, client_secret, source_label) for a company.
+
+	Uses the company's enabled BOG Company Credential if there is one,
+	otherwise the global login on BOG Integration Settings. The secret is
+	decrypted server-side only and never put on a whitelisted response."""
+	if company and frappe.db.exists(CREDENTIAL_DOCTYPE, {"company": company, "enabled": 1}):
+		name = frappe.db.get_value(CREDENTIAL_DOCTYPE, {"company": company, "enabled": 1}, "name")
+		client_id = frappe.db.get_value(CREDENTIAL_DOCTYPE, name, "client_id")
+		client_secret = get_decrypted_password(
+			CREDENTIAL_DOCTYPE, name, "client_secret", raise_exception=False
+		)
+		return client_id, client_secret, f"BOG Company Credential for {company}"
+
+	settings = get_settings()
+	client_secret = get_decrypted_password(
+		"BOG Integration Settings", "BOG Integration Settings", "client_secret", raise_exception=False
 	)
+	return settings.client_id, client_secret, "BOG Integration Settings"
 
 
-def get_access_token(force_refresh=False):
-	"""Return a valid OAuth2 access token, using a short-lived cache so we
-	don't request a fresh token on every single API call."""
+def _cache_key(company=None):
+	# Companies using the global fallback login share the original cache key.
+	if company and frappe.db.exists(CREDENTIAL_DOCTYPE, {"company": company, "enabled": 1}):
+		return f"{CACHE_KEY}:{company}"
+	return CACHE_KEY
+
+
+def clear_token_cache(company=None):
+	frappe.cache().delete_value(f"{CACHE_KEY}:{company}" if company else CACHE_KEY)
+
+
+def get_access_token(force_refresh=False, company=None):
+	"""Return a valid OAuth2 access token for a company's login, using a
+	short-lived cache so we don't request a fresh token on every API call."""
+	cache_key = _cache_key(company)
 	if not force_refresh:
-		cached = frappe.cache().get_value(CACHE_KEY)
+		cached = frappe.cache().get_value(cache_key)
 		if cached:
 			return cached
 
 	settings = get_settings()
-	client_id = settings.client_id
-	client_secret = _get_client_secret(settings)
+	client_id, client_secret, source = _get_credentials(company)
 
 	if not client_id or not client_secret:
-		raise BOGAPIError("Client ID / Client Secret are not set on BOG Integration Settings.")
+		raise BOGAPIError(f"Client ID / Client Secret are not set on {source}.")
 
 	try:
 		response = requests.post(
@@ -90,7 +121,7 @@ def get_access_token(force_refresh=False):
 
 	# Cache for a bit less than the real TTL so we refresh before it expires.
 	ttl = max(expires_in - 30, 15)
-	frappe.cache().set_value(CACHE_KEY, token, expires_in_sec=ttl)
+	frappe.cache().set_value(cache_key, token, expires_in_sec=ttl)
 	return token
 
 
@@ -101,14 +132,14 @@ def _safe_body(response, limit=500):
 		return "<no body>"
 
 
-def api_get(path, params=None):
+def api_get(path, params=None, company=None):
 	"""GET against the BOG API base URL, retrying once with a fresh token
 	if the first attempt comes back 401 (token expired/revoked)."""
 	settings = get_settings()
 	url = settings.api_base_url.rstrip("/") + path
 
 	for attempt in (1, 2):
-		token = get_access_token(force_refresh=(attempt == 2))
+		token = get_access_token(force_refresh=(attempt == 2), company=company)
 		try:
 			response = requests.get(
 				url,
@@ -133,18 +164,20 @@ def api_get(path, params=None):
 	raise BOGAPIError(f"{path} failed after token refresh (401 Unauthorized).")
 
 
-def fetch_balance(account_number, currency):
-	return api_get(f"/accounts/{account_number}/{currency}")
+def fetch_balance(account_number, currency, company=None):
+	return api_get(f"/accounts/{account_number}/{currency}", company=company)
 
 
-def fetch_statement(account_number, currency, start_date, end_date):
+def fetch_statement(account_number, currency, start_date, end_date, company=None):
 	"""start_date / end_date: date objects or 'YYYY-MM-DD' strings.
 	BOG's own statement endpoint caps a single call at 1000 records - if you
 	are doing a very large historical backfill, call this in smaller date
 	windows rather than one huge range."""
 	start_date = _as_date_str(start_date)
 	end_date = _as_date_str(end_date)
-	return api_get(f"/statement/{account_number}/{currency}/{start_date}/{end_date}")
+	return api_get(
+		f"/statement/{account_number}/{currency}/{start_date}/{end_date}", company=company
+	)
 
 
 def _as_date_str(d):
@@ -190,6 +223,46 @@ def test_connection():
 
 	settings.db_set("last_test_datetime", now_datetime(), update_modified=False)
 	settings.db_set("last_test_result", result["message"], update_modified=False)
+	return result
+
+
+def test_company_connection(company):
+	"""Same check as test_connection(), but with one company's own login and
+	that company's first enabled mapping. Result is saved on its
+	BOG Company Credential record."""
+	result = {"success": False, "message": ""}
+	try:
+		get_access_token(force_refresh=True, company=company)
+		message = f"Authenticated with Bank of Georgia as {company}."
+		mapping = frappe.db.get_value(
+			"BOG Account Mapping",
+			{"enabled": 1, "company": company},
+			["bog_account_number", "bog_currency"],
+			as_dict=True,
+		)
+		if mapping:
+			fetch_balance(mapping.bog_account_number, mapping.bog_currency, company=company)
+			message += (
+				f" Balance check on {mapping.bog_account_number} ({mapping.bog_currency}) also succeeded."
+			)
+		else:
+			message += f" No enabled account mapping for {company} yet, so account access was not tested."
+		result["success"] = True
+		result["message"] = message
+	except BOGAPIError as e:
+		result["message"] = str(e)
+	except Exception as e:  # noqa: BLE001
+		frappe.log_error(frappe.get_traceback(), "BOG Connector: test_company_connection")
+		result["message"] = f"Unexpected error: {e}"
+
+	name = frappe.db.get_value(CREDENTIAL_DOCTYPE, {"company": company}, "name")
+	if name:
+		frappe.db.set_value(
+			CREDENTIAL_DOCTYPE,
+			name,
+			{"last_test_datetime": now_datetime(), "last_test_result": result["message"]},
+			update_modified=False,
+		)
 	return result
 
 
@@ -243,7 +316,11 @@ def sync_one_mapping(mapping_name, manual=False):
 	try:
 		settings = get_settings()
 		if mapping.last_synced_date:
-			start_date = get_datetime(mapping.last_synced_date).date() + timedelta(days=1)
+			# Re-read the last synced day as well: a day is only complete once
+			# it is over, and transactions posted later that same day would
+			# otherwise never be fetched. Duplicates are skipped by
+			# reference_number in _create_bank_transaction().
+			start_date = get_datetime(mapping.last_synced_date).date()
 		else:
 			lookback = settings.default_lookback_days or 7
 			start_date = date.today() - timedelta(days=lookback)
@@ -252,15 +329,29 @@ def sync_one_mapping(mapping_name, manual=False):
 		if start_date > end_date:
 			log["message"] = "Already up to date (nothing to fetch)."
 		else:
-			data = fetch_statement(mapping.bog_account_number, mapping.bog_currency, start_date, end_date)
-			records = data.get("Records") or data.get("records") or []
+			# Fetch in windows so a long back-fill stays under the bank's
+			# 1000-records-per-call limit.
+			records_total = 0
 			created = 0
-			for record in records:
-				if _create_bank_transaction(mapping, record):
-					created += 1
+			window_start = start_date
+			while window_start <= end_date:
+				window_end = min(window_start + timedelta(days=STATEMENT_WINDOW_DAYS - 1), end_date)
+				data = fetch_statement(
+					mapping.bog_account_number,
+					mapping.bog_currency,
+					window_start,
+					window_end,
+					company=mapping.company,
+				)
+				records = data.get("Records") or data.get("records") or []
+				records_total += len(records)
+				for record in records:
+					if _create_bank_transaction(mapping, record):
+						created += 1
+				window_start = window_end + timedelta(days=1)
 			log["transactions_created"] = created
 			log["message"] = (
-				f"Fetched {len(records)} record(s) for {start_date} .. {end_date}, "
+				f"Fetched {records_total} record(s) for {start_date} .. {end_date}, "
 				f"created {created} new Bank Transaction(s)."
 			)
 

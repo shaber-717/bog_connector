@@ -42,5 +42,9 @@ frappe.ui.form.on("BOG Integration Settings", {
 		frm.add_custom_button(__("View Account Mappings"), () => {
 			frappe.set_route("List", "BOG Account Mapping");
 		});
+
+		frm.add_custom_button(__("View Company Logins"), () => {
+			frappe.set_route("List", "BOG Company Credential");
+		});
 	},
 });
